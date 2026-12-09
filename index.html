@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Train control</title>
+<style>
+  :root {
+    --bg: #14110f; --panel: #211c19; --line: #3a322d; --text: #f1e9e2; --muted: #a89b90;
+    --accent: #b3262d; --accent-text: #fff; --ok: #6fbf73; --warn: #e0a84a;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+    font: 16px/1.4 system-ui, sans-serif; max-width: 480px; margin-inline: auto;
+    -webkit-user-select: none; user-select: none; touch-action: manipulation;
+  }
+  h1 { font-size: 20px; font-weight: 600; margin: 0; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .row + .row { margin-top: 6px; }
+  .label { color: var(--muted); font-size: 14px; }
+  .value { font-variant-numeric: tabular-nums; }
+  button {
+    font: inherit; color: var(--text); background: transparent; border: 1px solid var(--line);
+    border-radius: 10px; padding: 12px 16px; min-height: 48px; cursor: pointer;
+  }
+  button:disabled { opacity: 0.4; cursor: default; }
+  button.primary, button[aria-pressed="true"], button[aria-selected="true"] {
+    background: var(--accent); border-color: var(--accent); color: var(--accent-text);
+  }
+  #stop, #stopAll { width: 100%; font-weight: 600; font-size: 18px; min-height: 60px; }
+  #stopAll { margin-bottom: 12px; }
+  #whistle { width: 100%; min-height: 64px; font-size: 18px; }
+  #bell.ringing { border-color: var(--accent); }
+  #whistle.down { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0; }
+  input[type=range] { width: 100%; height: 40px; accent-color: var(--accent); margin: 6px 0 0; }
+  #status { font-size: 14px; color: var(--muted); min-height: 20px; margin-bottom: 12px; }
+  #status.ok { color: var(--ok); }
+  #status.warn { color: var(--warn); }
+  #trains { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  #trains button { padding: 8px 14px; min-height: 44px; }
+  #trains .moving::after { content: " \25B6"; font-size: 12px; }
+  .note { color: var(--muted); font-size: 14px; margin: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Train control</h1>
+  <button id="add" class="primary">Add train</button>
+</header>
+<div id="status" role="status">No train connected</div>
+<div id="trains" role="tablist" aria-label="Connected trains"></div>
+<button id="stopAll" hidden>Stop all trains</button>
+
+<main id="panel" hidden>
+  <section>
+    <div class="row"><span class="label">Speed</span><span class="value" id="speedValue">0%</span></div>
+    <input id="speed" type="range" min="0" max="100" value="0" aria-label="Speed">
+    <div class="pair">
+      <button id="reverse" aria-pressed="false">Reverse</button>
+      <button id="forward" aria-pressed="true">Forward</button>
+    </div>
+    <button id="stop">Stop</button>
+  </section>
+
+  <section data-kind="board thomas">
+    <button id="whistle">Hold for whistle</button>
+    <div data-kind="board">
+      <div class="row" style="margin-top:12px"><span class="label">Whistle strength</span><span class="value" id="pitchValue">100%</span></div>
+      <input id="pitch" type="range" min="20" max="100" value="100" aria-label="Whistle strength">
+    </div>
+    <div class="pair" data-kind="thomas">
+      <button id="bell">Bell</button>
+      <button id="announce">All aboard!</button>
+    </div>
+    <p class="note" data-kind="thomas">The bell rings until you press it again or it stops by itself. After stopping or changing direction he ignores commands for a few seconds while he plays a sound.</p>
+  </section>
+
+  <section data-kind="board">
+    <div class="row">
+      <span class="label">Headlight</span>
+      <button id="light" aria-pressed="true">On</button>
+    </div>
+    <div class="row" style="margin-top:12px"><span class="label">Smoke</span><span class="value" id="smokeValue">Off</span></div>
+    <input id="smoke" type="range" min="0" max="100" step="10" value="0" aria-label="Smoke">
+  </section>
+
+  <section data-kind="bridge">
+    <p class="note">Radio train through the LionChief bridge. Speed and direction only; the horn, bell and lights are not worked out yet.</p>
+  </section>
+
+  <section>
+    <div class="row" data-kind="board"><span class="label">Track voltage (DC bus)</span><span class="value" id="bus">–</span></div>
+    <div class="row" data-kind="bridge"><span class="label">Engine's radio</span><span class="value" id="heard">–</span></div>
+    <div class="row" data-kind="thomas"><span class="label">Thomas</span><span class="value" id="listening">–</span></div>
+    <div class="row"><span class="label">Applied throttle</span><span class="value" id="applied">–</span></div>
+    <div class="row" data-kind="board"><span class="label">Motor back-EMF (speed)</span><span class="value" id="bemf">–</span></div>
+    <button id="disconnect" style="width:100%; margin-top:12px">Disconnect this train</button>
+  </section>
+</main>
+
+<script>
+// Every train speaks the same Bluetooth service: the Hogwarts board directly, a
+// radio-only LionChief engine through the bridge (firmware/lionchief_bridge), which
+// marks itself with bit 7 of the telemetry flags, and Thomas through the wired conversion
+// (firmware/thomas_ble), which sets bits 7 and 5.
+const SERVICE   = '4c1e0001-7a5b-4f3e-9d2c-8b6a5e4d3c2b';
+const CONTROL   = '4c1e0002-7a5b-4f3e-9d2c-8b6a5e4d3c2b';
+const TELEMETRY = '4c1e0003-7a5b-4f3e-9d2c-8b6a5e4d3c2b';
+const LIONCHIEF_SERVICE = 'e20a39f4-73f5-4bc4-a12f-17d1ad07a961';
+const SEND_EVERY_MS = 200;   // the firmware stops the train after 2 s without a command
+
+const $ = id => document.getElementById(id);
+const trains = [];
+let current = null;
+let message = null;   // { text, kind } shown instead of the selected train's status
+
+function newTrain(device) {
+  return {
+    device, control: null, timer: null, sending: false, dirty: false,
+    kind: 'board',   // 'board' (Hogwarts board), 'bridge' (radio train) or 'thomas'; telemetry decides
+    state: { speed: 0, direction: 1, whistle: false, pitch: 100, light: true, smoke: 0, emergencyStop: false,
+             bellPresses: 0, announcePresses: 0 },
+    telemetry: null,
+  };
+}
+
+function trainName(train) {
+  const base = { bridge: 'Radio train', thomas: 'Thomas' }[train.kind] || 'Hogwarts Express';
+  const same = trains.filter(t => t.kind === train.kind);
+  return same.length > 1 ? base + ' ' + (same.indexOf(train) + 1) : base;
+}
+
+function trainStatus(train) {
+  const t = train.telemetry;
+  if (!t) return { text: 'Connected', kind: 'ok' };
+  if (train.kind === 'thomas') {
+    if (t.flags & 1) return { text: 'Connected, but Thomas is off or asleep: switch him off and on', kind: 'warn' };
+    if (t.flags & 0x10) return { text: 'Connected; Thomas is busy with a sound and ignoring commands for a moment', kind: 'warn' };
+    return { text: 'Connected to Thomas', kind: 'ok' };
+  }
+  if (train.kind === 'bridge') {
+    if (t.flags & 1) return { text: 'Bridge connected, but its radio module does not answer', kind: 'warn' };
+    if (!(t.flags & 0x40)) return { text: 'Bridge connected; the engine is not being heard', kind: 'warn' };
+    return { text: 'Connected through the radio bridge', kind: 'ok' };
+  }
+  if (t.flags & 1) return { text: 'Connected, but track power is low or off', kind: 'warn' };
+  if (t.flags & 2) return { text: 'Whistle cut out; release the button', kind: 'warn' };
+  return { text: 'Connected', kind: 'ok' };
+}
+
+function packet(state) {
+  // Bytes 5-7 are read only by Thomas's firmware; the others ignore anything past byte 4.
+  const p = new DataView(new ArrayBuffer(8));
+  p.setInt8(0, state.direction * state.speed);
+  p.setUint8(1, state.whistle ? state.pitch : 0);
+  p.setUint8(2, state.light ? 100 : 0);
+  p.setUint8(3, state.smoke);
+  p.setUint8(4, state.emergencyStop ? 1 : 0);
+  p.setInt8(5, state.direction);
+  p.setUint8(6, state.bellPresses & 0xFF);       // a press is a change in the count
+  p.setUint8(7, state.announcePresses & 0xFF);
+  return p;
+}
+
+async function send(train) {
+  if (!train.control) return;
+  if (train.sending) { train.dirty = true; return; }
+  train.sending = true;
+  try {
+    do {
+      train.dirty = false;
+      const stopping = train.state.emergencyStop;
+      await train.control.writeValueWithoutResponse(packet(train.state));
+      if (stopping) train.state.emergencyStop = false;
+    } while (train.dirty && train.control);
+  } catch (err) {
+    if (train === current) say('Send failed: ' + err.message, 'warn');
+  } finally {
+    train.sending = false;
+  }
+}
+
+function say(text, kind) {
+  message = text ? { text, kind } : null;
+  renderStatus();
+}
+
+function renderStatus() {
+  const shown = message || (current ? trainStatus(current) : { text: 'No train connected' });
+  $('status').textContent = shown.text;
+  $('status').className = shown.kind || '';
+}
+
+function renderTrains() {
+  const list = $('trains');
+  list.textContent = '';
+  for (const train of trains) {
+    const chip = document.createElement('button');
+    chip.textContent = trainName(train);
+    chip.setAttribute('role', 'tab');
+    chip.setAttribute('aria-selected', train === current);
+    if (train.state.speed > 0) chip.classList.add('moving');
+    chip.addEventListener('click', () => select(train));
+    list.append(chip);
+  }
+  list.hidden = trains.length === 0;
+  $('stopAll').hidden = trains.length < 2;
+}
+
+function render() {
+  renderTrains();
+  renderStatus();
+  $('panel').hidden = !current;
+  if (!current) return;
+  const s = current.state, t = current.telemetry;
+  for (const el of document.querySelectorAll('[data-kind]')) el.hidden = !el.dataset.kind.split(' ').includes(current.kind);
+  $('speed').value = s.speed;
+  $('speedValue').textContent = s.speed + '%';
+  $('forward').setAttribute('aria-pressed', s.direction === 1);
+  $('reverse').setAttribute('aria-pressed', s.direction === -1);
+  $('pitch').value = s.pitch;
+  $('pitchValue').textContent = s.pitch + '%';
+  $('light').setAttribute('aria-pressed', s.light);
+  $('light').textContent = s.light ? 'On' : 'Off';
+  $('smoke').value = s.smoke;
+  $('smokeValue').textContent = s.smoke ? s.smoke + '%' : 'Off';
+  $('whistle').classList.toggle('down', s.whistle);
+  $('bus').textContent = t ? (t.busMv / 1000).toFixed(1) + ' V' : '–';
+  $('applied').textContent = t ? t.applied + '%' : '–';
+  $('bemf').textContent = t && t.bemfMv !== null ? (t.bemfMv / 1000).toFixed(2) + ' V' : '–';
+  $('heard').textContent = t ? (t.flags & 0x40 ? 'Heard' : 'Not heard') : '–';
+  $('listening').textContent = !t ? '–' : t.flags & 1 ? 'Off or asleep' : t.flags & 0x10 ? 'Busy with a sound' : 'Listening';
+  $('bell').classList.toggle('ringing', !!(t && t.buttons & 1));
+  $('announce').classList.toggle('ringing', !!(t && t.buttons & 8));
+}
+
+// Change the selected train and send it the new state.
+function update(changes) {
+  if (!current) return;
+  message = null;
+  Object.assign(current.state, changes);
+  render();
+  send(current);
+}
+
+function select(train) {
+  if (current && current !== train && current.state.whistle) {
+    current.state.whistle = false;   // a held whistle does not follow you to another train
+    send(current);
+  }
+  current = train;
+  message = null;
+  render();
+}
+
+function onTelemetry(train, event) {
+  const v = event.target.value;
+  if (v.byteLength < 4) return;
+  const flags = v.getUint8(3);
+  train.telemetry = {
+    busMv: v.getUint16(0, true),
+    applied: v.getInt8(2),
+    flags,
+    bemfMv: v.byteLength >= 6 ? v.getUint16(4, true) : null,
+    buttons: v.byteLength >= 5 ? v.getUint8(4) : 0,
+  };
+  const kind = (flags & 0xA0) === 0xA0 ? 'thomas' : flags & 0x80 ? 'bridge' : 'board';
+  if (kind !== train.kind) { train.kind = kind; render(); }
+  else if (train === current) render();
+}
+
+function onDisconnected(train) {
+  clearInterval(train.timer);
+  train.control = null;
+  const name = trainName(train);
+  const index = trains.indexOf(train);
+  if (index >= 0) trains.splice(index, 1);
+  if (current === train) current = trains[0] || null;
+  say(name + ' disconnected. It stops by itself.', 'warn');
+  render();
+}
+
+async function addTrain() {
+  let train = null;
+  try {
+    say('Choosing device…');
+    // In LionChief mode the Hogwarts board advertises the LionChief service first and its
+    // own service in the scan response, so match either. Real LionChief engines show up too.
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE] }, { services: [LIONCHIEF_SERVICE] }],
+      optionalServices: [SERVICE],
+    });
+    const existing = trains.find(t => t.device.id === device.id);
+    if (existing) { select(existing); return; }
+    train = newTrain(device);
+    device.addEventListener('gattserverdisconnected', () => { if (trains.includes(train)) onDisconnected(train); });
+    say('Connecting…');
+    const server = await device.gatt.connect();
+    let service;
+    try {
+      service = await server.getPrimaryService(SERVICE);
+    } catch (err) {
+      throw new Error('that device is not one of these trains (a factory LionChief engine?)');
+    }
+    const telemetry = await service.getCharacteristic(TELEMETRY);
+    telemetry.addEventListener('characteristicvaluechanged', event => onTelemetry(train, event));
+    await telemetry.startNotifications();
+    train.control = await service.getCharacteristic(CONTROL);
+    trains.push(train);
+    train.timer = setInterval(() => send(train), SEND_EVERY_MS);
+    select(train);
+    send(train);
+  } catch (err) {
+    if (train && train.device.gatt.connected) train.device.gatt.disconnect();
+    if (err.name !== 'NotFoundError') say('Could not connect: ' + err.message, 'warn');
+    else say(null);
+  }
+}
+
+function stopAll() {
+  for (const train of trains) {
+    Object.assign(train.state, { speed: 0, whistle: false, emergencyStop: true });
+    send(train);
+  }
+  message = null;
+  render();
+}
+
+$('add').addEventListener('click', addTrain);
+$('stopAll').addEventListener('click', stopAll);
+$('disconnect').addEventListener('click', () => { if (current) current.device.gatt.disconnect(); });
+$('speed').addEventListener('input', e => update({ speed: +e.target.value }));
+$('forward').addEventListener('click', () => update({ direction: 1 }));
+$('reverse').addEventListener('click', () => update({ direction: -1 }));
+$('stop').addEventListener('click', () => update({ speed: 0, emergencyStop: true }));
+$('pitch').addEventListener('input', e => update({ pitch: +e.target.value }));
+$('light').addEventListener('click', () => update({ light: !current.state.light }));
+$('smoke').addEventListener('input', e => update({ smoke: +e.target.value }));
+$('bell').addEventListener('click', () => update({ bellPresses: current.state.bellPresses + 1 }));
+$('announce').addEventListener('click', () => update({ announcePresses: current.state.announcePresses + 1 }));
+
+const whistle = $('whistle');
+whistle.addEventListener('pointerdown', e => { whistle.setPointerCapture(e.pointerId); update({ whistle: true }); });
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  whistle.addEventListener(type, () => { if (current && current.state.whistle) update({ whistle: false }); });
+}
+whistle.addEventListener('contextmenu', e => e.preventDefault());
+
+render();
+if (!navigator.bluetooth) {
+  $('add').disabled = true;
+  say('This browser has no Web Bluetooth. Use Chrome or Edge on Android, Windows or macOS.', 'warn');
+}
+</script>
+</body>
+</html>
