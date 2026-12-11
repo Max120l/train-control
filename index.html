@@ -35,6 +35,7 @@
   #stopAll { margin-bottom: 12px; }
   #whistle { width: 100%; min-height: 64px; font-size: 18px; }
   #bell.ringing { border-color: var(--accent); }
+  input.brake { accent-color: var(--warn); }
   #whistle.down { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
   .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0; }
   input[type=range] { width: 100%; height: 40px; accent-color: var(--accent); margin: 6px 0 0; }
@@ -58,22 +59,33 @@
 
 <main id="panel" hidden>
   <section>
-    <div class="row"><span class="label">Speed</span><span class="value" id="speedValue">0%</span></div>
-    <input id="speed" type="range" min="0" max="100" value="0" aria-label="Speed">
+    <div data-kind="board bridge thomas">
+      <div class="row"><span class="label">Speed</span><span class="value" id="speedValue">0%</span></div>
+      <input id="speed" type="range" min="0" max="100" value="0" aria-label="Speed">
+    </div>
+    <div data-kind="cab">
+      <div class="row"><span class="label">Speed</span><span class="value" id="cabSpeed">–</span></div>
+      <div class="row" style="margin-top:12px"><span class="label">Throttle</span><span class="value" id="throttleValue">Closed</span></div>
+      <input id="throttle" type="range" min="0" max="100" value="0" aria-label="Throttle">
+      <div class="row" style="margin-top:12px"><span class="label">Brake</span><span class="value" id="brakeValue">Off</span></div>
+      <input id="brake" type="range" min="0" max="100" value="0" aria-label="Brake" class="brake">
+      <div class="row" style="margin-top:12px"><span class="label">Reverser</span></div>
+    </div>
     <div class="pair">
       <button id="reverse" aria-pressed="false">Reverse</button>
       <button id="forward" aria-pressed="true">Forward</button>
     </div>
+    <p class="note" data-kind="cab" style="margin-bottom:12px">The throttle sets how hard he pulls; close it and he coasts. The reverser takes effect once he has stopped.</p>
     <button id="stop">Stop</button>
   </section>
 
-  <section data-kind="board thomas">
+  <section data-kind="board thomas cab">
     <button id="whistle">Hold for whistle</button>
     <div data-kind="board">
       <div class="row" style="margin-top:12px"><span class="label">Whistle strength</span><span class="value" id="pitchValue">100%</span></div>
       <input id="pitch" type="range" min="20" max="100" value="100" aria-label="Whistle strength">
     </div>
-    <div class="pair" data-kind="thomas">
+    <div class="pair" data-kind="thomas cab">
       <button id="bell">Bell</button>
       <button id="announce">All aboard!</button>
     </div>
@@ -97,7 +109,8 @@
     <div class="row" data-kind="board"><span class="label">Track voltage (DC bus)</span><span class="value" id="bus">–</span></div>
     <div class="row" data-kind="bridge"><span class="label">Engine's radio</span><span class="value" id="heard">–</span></div>
     <div class="row" data-kind="thomas"><span class="label">Thomas</span><span class="value" id="listening">–</span></div>
-    <div class="row"><span class="label">Applied throttle</span><span class="value" id="applied">–</span></div>
+    <div class="row" data-kind="board bridge thomas"><span class="label">Applied throttle</span><span class="value" id="applied">–</span></div>
+    <div class="row" data-kind="cab"><span class="label">Motor power</span><span class="value" id="duty">–</span></div>
     <div class="row" data-kind="board"><span class="label">Motor back-EMF (speed)</span><span class="value" id="bemf">–</span></div>
     <button id="disconnect" style="width:100%; margin-top:12px">Disconnect this train</button>
   </section>
@@ -107,7 +120,8 @@
 // Every train speaks the same Bluetooth service: the Hogwarts board directly, a
 // radio-only LionChief engine through the bridge (firmware/lionchief_bridge), which
 // marks itself with bit 7 of the telemetry flags, and Thomas through the wired conversion
-// (firmware/thomas_ble), which sets bits 7 and 5.
+// (firmware/thomas_ble), which sets bits 7 and 5. Thomas on direct drive (firmware/
+// thomas_direct) also sets bit 3: he has cab controls (throttle, reverser and brake).
 const SERVICE   = '4c1e0001-7a5b-4f3e-9d2c-8b6a5e4d3c2b';
 const CONTROL   = '4c1e0002-7a5b-4f3e-9d2c-8b6a5e4d3c2b';
 const TELEMETRY = '4c1e0003-7a5b-4f3e-9d2c-8b6a5e4d3c2b';
@@ -122,15 +136,15 @@ let message = null;   // { text, kind } shown instead of the selected train's st
 function newTrain(device) {
   return {
     device, control: null, timer: null, sending: false, dirty: false,
-    kind: 'board',   // 'board' (Hogwarts board), 'bridge' (radio train) or 'thomas'; telemetry decides
+    kind: 'board',   // 'board' (Hogwarts board), 'bridge' (radio train), 'thomas' or 'cab'; telemetry decides
     state: { speed: 0, direction: 1, whistle: false, pitch: 100, light: true, smoke: 0, emergencyStop: false,
-             bellPresses: 0, announcePresses: 0 },
+             bellPresses: 0, announcePresses: 0, throttle: 0, brake: 0 },
     telemetry: null,
   };
 }
 
 function trainName(train) {
-  const base = { bridge: 'Radio train', thomas: 'Thomas' }[train.kind] || 'Hogwarts Express';
+  const base = { bridge: 'Radio train', thomas: 'Thomas', cab: 'Thomas' }[train.kind] || 'Hogwarts Express';
   const same = trains.filter(t => t.kind === train.kind);
   return same.length > 1 ? base + ' ' + (same.indexOf(train) + 1) : base;
 }
@@ -138,6 +152,7 @@ function trainName(train) {
 function trainStatus(train) {
   const t = train.telemetry;
   if (!t) return { text: 'Connected', kind: 'ok' };
+  if (train.kind === 'cab') return { text: 'Connected to Thomas', kind: 'ok' };
   if (train.kind === 'thomas') {
     if (t.flags & 1) return { text: 'Connected, but Thomas is off or asleep: switch him off and on', kind: 'warn' };
     if (t.flags & 0x10) return { text: 'Connected; Thomas is busy with a sound and ignoring commands for a moment', kind: 'warn' };
@@ -154,8 +169,9 @@ function trainStatus(train) {
 }
 
 function packet(state) {
-  // Bytes 5-7 are read only by Thomas's firmware; the others ignore anything past byte 4.
-  const p = new DataView(new ArrayBuffer(8));
+  // Bytes 5-7 are read only by Thomas's firmware, 8-9 (cab controls) only on direct drive;
+  // the others ignore anything past what they use.
+  const p = new DataView(new ArrayBuffer(10));
   p.setInt8(0, state.direction * state.speed);
   p.setUint8(1, state.whistle ? state.pitch : 0);
   p.setUint8(2, state.light ? 100 : 0);
@@ -164,6 +180,8 @@ function packet(state) {
   p.setInt8(5, state.direction);
   p.setUint8(6, state.bellPresses & 0xFF);       // a press is a change in the count
   p.setUint8(7, state.announcePresses & 0xFF);
+  p.setUint8(8, state.throttle);
+  p.setUint8(9, state.brake);
   return p;
 }
 
@@ -204,7 +222,8 @@ function renderTrains() {
     chip.textContent = trainName(train);
     chip.setAttribute('role', 'tab');
     chip.setAttribute('aria-selected', train === current);
-    if (train.state.speed > 0) chip.classList.add('moving');
+    const moving = train.kind === 'cab' ? !!(train.telemetry && train.telemetry.applied) : train.state.speed > 0;
+    if (moving) chip.classList.add('moving');
     chip.addEventListener('click', () => select(train));
     list.append(chip);
   }
@@ -235,6 +254,13 @@ function render() {
   $('bemf').textContent = t && t.bemfMv !== null ? (t.bemfMv / 1000).toFixed(2) + ' V' : '–';
   $('heard').textContent = t ? (t.flags & 0x40 ? 'Heard' : 'Not heard') : '–';
   $('listening').textContent = !t ? '–' : t.flags & 1 ? 'Off or asleep' : t.flags & 0x10 ? 'Busy with a sound' : 'Listening';
+  $('throttle').value = s.throttle;
+  $('throttleValue').textContent = s.throttle ? s.throttle + '%' : 'Closed';
+  $('brake').value = s.brake;
+  $('brakeValue').textContent = s.brake ? s.brake + '%' : 'Off';
+  $('cabSpeed').textContent = !t ? '–' : t.applied === 0 ? 'Stopped' : Math.abs(t.applied) + '% ' + (t.applied > 0 ? 'forward' : 'reverse');
+  $('duty').textContent = t && t.duty !== null ? t.duty + '%' : '–';
+  $('bell').textContent = current.kind === 'cab' ? "Guard's whistle" : 'Bell';
   $('bell').classList.toggle('ringing', !!(t && t.buttons & 1));
   $('announce').classList.toggle('ringing', !!(t && t.buttons & 8));
 }
@@ -268,8 +294,9 @@ function onTelemetry(train, event) {
     flags,
     bemfMv: v.byteLength >= 6 ? v.getUint16(4, true) : null,
     buttons: v.byteLength >= 5 ? v.getUint8(4) : 0,
+    duty: v.byteLength >= 6 ? v.getUint8(5) : null,
   };
-  const kind = (flags & 0xA0) === 0xA0 ? 'thomas' : flags & 0x80 ? 'bridge' : 'board';
+  const kind = (flags & 0xA8) === 0xA8 ? 'cab' : (flags & 0xA0) === 0xA0 ? 'thomas' : flags & 0x80 ? 'bridge' : 'board';
   if (kind !== train.kind) { train.kind = kind; render(); }
   else if (train === current) render();
 }
@@ -324,7 +351,7 @@ async function addTrain() {
 
 function stopAll() {
   for (const train of trains) {
-    Object.assign(train.state, { speed: 0, whistle: false, emergencyStop: true });
+    Object.assign(train.state, { speed: 0, throttle: 0, whistle: false, emergencyStop: true });
     send(train);
   }
   message = null;
@@ -337,7 +364,9 @@ $('disconnect').addEventListener('click', () => { if (current) current.device.ga
 $('speed').addEventListener('input', e => update({ speed: +e.target.value }));
 $('forward').addEventListener('click', () => update({ direction: 1 }));
 $('reverse').addEventListener('click', () => update({ direction: -1 }));
-$('stop').addEventListener('click', () => update({ speed: 0, emergencyStop: true }));
+$('stop').addEventListener('click', () => update({ speed: 0, throttle: 0, emergencyStop: true }));
+$('throttle').addEventListener('input', e => update({ throttle: +e.target.value }));
+$('brake').addEventListener('input', e => update({ brake: +e.target.value }));
 $('pitch').addEventListener('input', e => update({ pitch: +e.target.value }));
 $('light').addEventListener('click', () => update({ light: !current.state.light }));
 $('smoke').addEventListener('input', e => update({ smoke: +e.target.value }));
