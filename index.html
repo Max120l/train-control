@@ -89,6 +89,10 @@
       <button id="bell">Bell</button>
       <button id="announce">All aboard!</button>
     </div>
+    <div data-kind="cab">
+      <div class="row" style="margin-top:12px"><span class="label">Sound</span><span class="value" id="volumeValue">80%</span></div>
+      <input id="volume" type="range" min="0" max="100" step="5" value="80" aria-label="Sound volume">
+    </div>
     <p class="note" data-kind="thomas">The bell rings until you press it again or it stops by itself. After stopping or changing direction he ignores commands for a few seconds while he plays a sound.</p>
   </section>
 
@@ -138,7 +142,8 @@ function newTrain(device) {
     device, control: null, timer: null, sending: false, dirty: false,
     kind: 'board',   // 'board' (Hogwarts board), 'bridge' (radio train), 'thomas' or 'cab'; telemetry decides
     state: { speed: 0, direction: 1, whistle: false, pitch: 100, light: true, smoke: 0, emergencyStop: false,
-             bellPresses: 0, announcePresses: 0, throttle: 0, brake: 0 },
+             bellPresses: 0, announcePresses: 0, throttle: 0, brake: 0,
+             volume: +(localStorage.getItem('thomasVolume') ?? 80) },
     telemetry: null,
   };
 }
@@ -169,9 +174,9 @@ function trainStatus(train) {
 }
 
 function packet(state) {
-  // Bytes 5-7 are read only by Thomas's firmware, 8-9 (cab controls) only on direct drive;
+  // Bytes 5-7 are read only by Thomas's firmware, 8-10 (cab controls, volume) only on direct drive;
   // the others ignore anything past what they use.
-  const p = new DataView(new ArrayBuffer(10));
+  const p = new DataView(new ArrayBuffer(11));
   p.setInt8(0, state.direction * state.speed);
   p.setUint8(1, state.whistle ? state.pitch : 0);
   p.setUint8(2, state.light ? 100 : 0);
@@ -182,6 +187,7 @@ function packet(state) {
   p.setUint8(7, state.announcePresses & 0xFF);
   p.setUint8(8, state.throttle);
   p.setUint8(9, state.brake);
+  p.setUint8(10, state.volume);   // Thomas on direct drive: 0 = sound off
   return p;
 }
 
@@ -258,6 +264,8 @@ function render() {
   $('throttleValue').textContent = s.throttle ? s.throttle + '%' : 'Closed';
   $('brake').value = s.brake;
   $('brakeValue').textContent = s.brake ? s.brake + '%' : 'Off';
+  $('volume').value = s.volume;
+  $('volumeValue').textContent = s.volume ? s.volume + '%' : 'Off';
   $('cabSpeed').textContent = !t ? '–' : t.applied === 0 ? 'Stopped' : Math.abs(t.applied) + '% ' + (t.applied > 0 ? 'forward' : 'reverse');
   $('duty').textContent = t && t.duty !== null ? t.duty + '%' : '–';
   $('bell').textContent = current.kind === 'cab' ? "Guard's whistle" : 'Bell';
@@ -367,6 +375,10 @@ $('reverse').addEventListener('click', () => update({ direction: -1 }));
 $('stop').addEventListener('click', () => update({ speed: 0, throttle: 0, emergencyStop: true }));
 $('throttle').addEventListener('input', e => update({ throttle: +e.target.value }));
 $('brake').addEventListener('input', e => update({ brake: +e.target.value }));
+$('volume').addEventListener('input', e => {
+  localStorage.setItem('thomasVolume', e.target.value);
+  update({ volume: +e.target.value });
+});
 $('pitch').addEventListener('input', e => update({ pitch: +e.target.value }));
 $('light').addEventListener('click', () => update({ light: !current.state.light }));
 $('smoke').addEventListener('input', e => update({ smoke: +e.target.value }));
