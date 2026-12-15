@@ -93,7 +93,11 @@
       <span class="label">Whistles and announcements</span>
       <button id="autoSounds" aria-pressed="true">On</button>
     </div>
-    <p class="note" style="margin-top:12px">The train leaves the station, runs, stops and waits, over and over, until you end it or touch a driving control. Keep this page open; on a phone the screen stays on while it runs.</p>
+    <div class="row" style="margin-top:12px">
+      <span class="label">Crossings, slow stretches and signals</span>
+      <button id="autoEvents" aria-pressed="true">On</button>
+    </div>
+    <p class="note" style="margin-top:12px">The train leaves the station, runs, stops and waits, over and over, until you end it or touch a driving control. On the way it slows for level crossings and slow stretches, and now and then stops at a signal. The times are rough: every run and stop comes out a little longer or shorter. Keep this page open; on a phone the screen stays on while it runs.</p>
   </section>
 
   <section data-kind="board thomas cab castle">
@@ -294,6 +298,8 @@ function renderPanel() {
   $('autoDwellValue').textContent = minutes(set.dwell * 1000);
   $('autoSounds').setAttribute('aria-pressed', set.sounds);
   $('autoSounds').textContent = set.sounds ? 'On' : 'Off';
+  $('autoEvents').setAttribute('aria-pressed', set.events);
+  $('autoEvents').textContent = set.events ? 'On' : 'Off';
   for (const el of document.querySelectorAll('[data-kind]')) el.hidden = !el.dataset.kind.split(' ').includes(current.kind);
   $('speed').value = s.speed;
   $('speedValue').textContent = s.speed + '%';
@@ -434,7 +440,8 @@ const CAPS = {
   cab:    { cab: true, whistle: true, announce: true, guard: true },
   castle: { cab: true, whistle: true, announce: true, guard: true },
 };
-const AUTO_DEFAULTS = { cruise: 30, run: 60, dwell: 15, sounds: true };   // percent, seconds, seconds
+const AUTO_DEFAULTS = { cruise: 30, run: 60, dwell: 15, sounds: true, events: true };   // percent, seconds, seconds
+const EVENT_GAP_S = [10, 28];           // plain running between one crossing, slow stretch or signal and the next
 const CAB_START_THROTTLE = 70;          // opened this far to get away, so the motor does not struggle
 const AUTO_ACCEL = 3, AUTO_DECEL = 5;   // percent a second, for engines driven by speed
 const STAND_BRAKE = 25;                 // brake held on while standing (cab controls)
@@ -477,10 +484,48 @@ function soundBusy(train) {
 
 function toot(auto, at, ms) { auto.toots.push([at, at + ms]); }
 
+const between = (low, high) => low + (high - low) * Math.random();
+
+// Something on the way between two stations. The train is at its running speed times
+// 'factor' while it lasts: a level crossing (whistle long, long, short, long and slow over
+// it), a slow stretch, or now and then a signal at danger (stop, wait, two toots, go).
+function startEvent(train, now) {
+  const a = train.auto, set = train.autoSettings, caps = CAPS[train.kind];
+  const roll = Math.random();
+  const kind = roll < 0.2 && a.until - now > 35000 ? 'signal' : roll < 0.6 ? 'crossing' : 'slow';
+  const e = a.event = { kind, since: now, until: 0, factor: 0, wait: 0, stoppedAt: null };
+  if (kind === 'crossing') {
+    e.factor = between(0.45, 0.6);
+    e.until = now + between(9, 13) * 1000;
+    if (set.sounds && caps.whistle) {
+      const w = now + 1500;
+      toot(a, w, 1100); toot(a, w + 1600, 1100); toot(a, w + 3200, 350); toot(a, w + 4050, 1600);
+    }
+  } else if (kind === 'slow') {
+    e.factor = between(0.5, 0.75);
+    e.until = now + between(8, 20) * 1000;
+  } else {
+    e.wait = between(4, 10) * 1000;
+  }
+  a.integral = 0;
+}
+
+function endEvent(auto, now) {
+  auto.event = null;
+  auto.integral = 0;
+  auto.nextEvent = now + between(...EVENT_GAP_S) * 1000;
+  auto.nextToot = Math.max(auto.nextToot, now + 8000);
+}
+
 function autoStatus(train, now = Date.now()) {
   const a = train.auto;
   if (!a) return 'Off';
   if (a.phase === 'boarding') return 'Leaving the station';
+  if (a.phase === 'running' && a.event) {
+    if (a.event.kind === 'crossing') return 'Slowing for a level crossing';
+    if (a.event.kind === 'slow') return 'Slow stretch';
+    return a.event.stoppedAt ? 'Held at a signal' : 'Signal at danger: stopping';
+  }
   if (a.phase === 'running') return 'Running: next stop in ' + minutes(a.until - now);
   if (a.phase === 'approaching') return a.ending ? 'Stopping to end the run' : 'Arriving at the station';
   return 'At the station: leaves in ' + minutes(a.until - now);
@@ -498,17 +543,23 @@ function enterPhase(train, phase, now) {
     if (set.sounds && caps.whistle) a.steps.push({ act: at => toot(a, at, 700), then: 1.5 });
     a.stepAt = now + 500;
   } else if (phase === 'running') {
-    a.until = now + set.run * 1000 * (0.8 + 0.4 * Math.random());
-    a.nextToot = now + (20 + 25 * Math.random()) * 1000;
+    // No two runs alike: the time, the speed and what happens on the way all vary.
+    a.until = now + set.run * 1000 * between(0.7, 1.3);
+    a.legFactor = between(0.85, 1);
+    a.event = null;
+    a.nextEvent = now + between(...EVENT_GAP_S) * 1000;
+    a.nextToot = now + between(20, 45) * 1000;
     a.integral = 0;
     a.level = s.speed;
     if (caps.cab) s.brake = 0;
   } else if (phase === 'approaching') {
+    a.event = null;
     a.stoppedAt = null;
+    a.toots = [];
     if (caps.cab) s.throttle = 0;
     if (set.sounds && caps.whistle) toot(a, now + 300, 1500);
   } else {   // standing
-    a.until = now + set.dwell * 1000;
+    a.until = now + set.dwell * 1000 * between(0.7, 1.4);
   }
   if (phase === 'boarding' || phase === 'standing') {
     if (caps.cab) Object.assign(s, { throttle: 0, brake: STAND_BRAKE });
@@ -521,7 +572,8 @@ function startAuto(train, now = Date.now()) {
   const moving = CAPS[train.kind].cab ? !!(t && t.applied) : train.state.speed > 0;
   train.state.emergencyStop = false;
   train.auto = { phase: null, since: now, last: now, until: 0, ending: false,
-                 steps: [], stepAt: 0, toots: [], nextToot: 0, integral: 0, level: 0, stoppedAt: null };
+                 steps: [], stepAt: 0, toots: [], nextToot: 0, integral: 0, level: 0, stoppedAt: null,
+                 legFactor: 1, event: null, nextEvent: 0 };
   enterPhase(train, moving ? 'running' : 'boarding', now);
   syncWakeLock();
 }
@@ -555,28 +607,48 @@ function autoStep(train, now) {
   if (a.phase === 'boarding') {
     if (now >= a.stepAt && (!soundBusy(train) || now >= a.stepAt + 8000)) {
       const step = a.steps.shift();
-      if (step) { step.act(now); a.stepAt = now + step.then * 1000; }
+      if (step) { step.act(now); a.stepAt = now + step.then * 1000 * between(0.9, 1.4); }
       else enterPhase(train, 'running', now);
     }
   } else if (a.phase === 'running') {
-    if (caps.cab) {
-      const hold = cabThrottleFor(set.cruise), error = set.cruise - speedNow;
+    if (!a.event && set.events && now >= a.nextEvent && a.until - now > 25000) startEvent(train, now);
+    const e = a.event;
+    if (e && e.kind === 'signal') {
+      const sinceEvent = now - e.since;
+      const stopped = caps.cab ? (t && speedNow === 0 && sinceEvent > 1000) || sinceEvent > 45000 : a.level === 0;
+      if (stopped) e.stoppedAt ??= now;
+      const waited = e.stoppedAt ? now - e.stoppedAt : 0;
+      if (waited >= e.wait && (!soundBusy(train) || waited >= e.wait + 10000)) {   // the signal clears
+        if (set.sounds && caps.whistle) { toot(a, now, 400); toot(a, now + 750, 400); }
+        endEvent(a, now);
+      }
+    } else if (e && now >= e.until) {
+      endEvent(a, now);
+    }
+    const halt = a.event && a.event.kind === 'signal';
+    const goal = halt ? 0 : Math.max(5, Math.round(set.cruise * a.legFactor * (a.event ? a.event.factor : 1)));
+    if (caps.cab && halt) {
+      // Shut off, then brake to a stand and hold him there.
+      s.throttle = 0;
+      s.brake = a.event.stoppedAt ? STAND_BRAKE : now - a.event.since < 1500 ? 0 : speedNow > 12 ? 45 : STAND_BRAKE;
+    } else if (caps.cab) {
+      const hold = cabThrottleFor(goal), error = goal - speedNow;
       if (Math.abs(error) < 6) a.integral = clamp(a.integral + 0.5 * error * dt, -15, 15);
       // Well below speed this sits at the starting throttle; near it, it eases back to hold.
       // The speed comes in whole percent: ignore a one-percent flicker so the throttle sits still.
       const push = Math.abs(error) <= 1 ? 0 : 3 * error;
       s.throttle = Math.round(clamp(hold + push + a.integral, 0, Math.max(CAB_START_THROTTLE, hold + 12)));
-      s.brake = error < -10 ? 20 : 0;   // well over the speed asked for: it was turned down
+      s.brake = error < -4 ? 25 : 0;   // over the speed wanted now: a touch of brake brings him down
     } else {
-      a.level += clamp(set.cruise - a.level, -AUTO_DECEL * dt, AUTO_ACCEL * dt);
+      a.level += clamp(goal - a.level, -AUTO_DECEL * dt, AUTO_ACCEL * dt);
       s.speed = Math.round(a.level);
     }
-    if (set.sounds && caps.whistle && now >= a.nextToot && a.until - now > 10000) {
-      if (Math.random() < 0.5) toot(a, now, 1500);
+    if (set.sounds && caps.whistle && !a.event && now >= a.nextToot && a.until - now > 10000) {
+      if (Math.random() < 0.5) toot(a, now, between(1000, 1800));
       else { toot(a, now, 500); toot(a, now + 900, 500); }
-      a.nextToot = now + (20 + 25 * Math.random()) * 1000;
+      a.nextToot = now + between(20, 45) * 1000;
     }
-    if (now >= a.until) enterPhase(train, 'approaching', now);
+    if (now >= a.until && !a.event) enterPhase(train, 'approaching', now);
   } else if (a.phase === 'approaching') {
     if (caps.cab) {
       // Shut off and coast, then brake: firmly at first, lightly for the last few yards.
@@ -679,6 +751,7 @@ $('autoCruise').addEventListener('input', e => setAuto('cruise', +e.target.value
 $('autoRun').addEventListener('input', e => setAuto('run', +e.target.value));
 $('autoDwell').addEventListener('input', e => setAuto('dwell', +e.target.value));
 $('autoSounds').addEventListener('click', () => setAuto('sounds', !current.autoSettings.sounds));
+$('autoEvents').addEventListener('click', () => setAuto('events', !current.autoSettings.events));
 $('volume').addEventListener('input', e => {
   localStorage.setItem('thomasVolume', e.target.value);
   update({ volume: +e.target.value });
