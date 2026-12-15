@@ -80,6 +80,22 @@
     <button id="stop">Stop</button>
   </section>
 
+  <section>
+    <div class="row"><span class="label" id="autoTitle">Auto run</span><span class="value" id="autoStatus">Off</span></div>
+    <button id="auto" aria-pressed="false" style="width:100%; margin-top:8px">Start auto run</button>
+    <div class="row" style="margin-top:12px"><span class="label">Cruising speed</span><span class="value" id="autoCruiseValue">30%</span></div>
+    <input id="autoCruise" type="range" min="10" max="100" step="5" value="30" aria-label="Auto run cruising speed">
+    <div class="row" style="margin-top:12px"><span class="label">Run between stations</span><span class="value" id="autoRunValue">1:00</span></div>
+    <input id="autoRun" type="range" min="15" max="300" step="15" value="60" aria-label="Run between stations">
+    <div class="row" style="margin-top:12px"><span class="label">Station stop</span><span class="value" id="autoDwellValue">0:15</span></div>
+    <input id="autoDwell" type="range" min="5" max="120" step="5" value="15" aria-label="Station stop">
+    <div class="row" style="margin-top:12px" data-kind="board thomas cab castle">
+      <span class="label">Whistles and announcements</span>
+      <button id="autoSounds" aria-pressed="true">On</button>
+    </div>
+    <p class="note" style="margin-top:12px">The train leaves the station, runs, stops and waits, over and over, until you end it or touch a driving control. Keep this page open; on a phone the screen stays on while it runs.</p>
+  </section>
+
   <section data-kind="board thomas cab castle">
     <button id="whistle">Hold for whistle</button>
     <div data-kind="castle">
@@ -150,9 +166,11 @@ let message = null;   // { text, kind } shown instead of the selected train's st
 
 function newTrain(device) {
   return {
-    device, control: null, timer: null, sending: false, dirty: false,
+    device, control: null, sending: false, dirty: false,
     kind: 'board',   // 'board' or 'castle' (Hogwarts board), 'bridge' (radio train), 'thomas' or 'cab'; telemetry decides
-    state: { speed: 0, direction: 1, whistle: false, pitch: 100, light: true, smoke: 0, emergencyStop: false,
+    auto: null,      // the auto run in progress, see startAuto
+    autoSettings: loadAutoSettings(device),
+    state: { speed: 0, direction: 1, whistle: false, autoWhistle: false, pitch: 100, light: true, smoke: 0, emergencyStop: false,
              bellPresses: 0, announcePresses: 0, throttle: 0, brake: 0,
              volume: +(localStorage.getItem('thomasVolume') ?? 80),
              whistleMode: +(localStorage.getItem('whistleMode') ?? 2) },   // 0 air, 1 recorded, 2 both
@@ -192,7 +210,7 @@ function packet(state) {
   // the others ignore anything past what they use.
   const p = new DataView(new ArrayBuffer(12));
   p.setInt8(0, state.direction * state.speed);
-  p.setUint8(1, state.whistle ? state.pitch : 0);
+  p.setUint8(1, state.whistle || state.autoWhistle ? state.pitch : 0);
   p.setUint8(2, state.light ? 100 : 0);
   p.setUint8(3, state.smoke);
   p.setUint8(4, state.emergencyStop ? 1 : 0);
@@ -240,7 +258,7 @@ function renderTrains() {
   list.textContent = '';
   for (const train of trains) {
     const chip = document.createElement('button');
-    chip.textContent = trainName(train);
+    chip.textContent = trainName(train) + (train.auto ? ' · auto' : '');
     chip.setAttribute('role', 'tab');
     chip.setAttribute('aria-selected', train === current);
     const moving = train.kind === 'cab' || train.kind === 'castle' ? !!(train.telemetry && train.telemetry.applied) : train.state.speed > 0;
@@ -255,9 +273,27 @@ function renderTrains() {
 function render() {
   renderTrains();
   renderStatus();
+  renderPanel();
+}
+
+// The selected train's controls and readouts.
+function renderPanel() {
   $('panel').hidden = !current;
   if (!current) return;
-  const s = current.state, t = current.telemetry;
+  const s = current.state, t = current.telemetry, a = current.auto, set = current.autoSettings;
+  $('autoTitle').textContent = 'Auto run: ' + trainName(current);
+  $('autoStatus').textContent = autoStatus(current);
+  $('auto').textContent = !a ? 'Start auto run' : a.ending ? 'Ending at the station…' : 'End auto run';
+  $('auto').setAttribute('aria-pressed', !!a);
+  $('auto').disabled = !!(a && a.ending);
+  $('autoCruise').value = set.cruise;
+  $('autoCruiseValue').textContent = set.cruise + '%';
+  $('autoRun').value = set.run;
+  $('autoRunValue').textContent = minutes(set.run * 1000);
+  $('autoDwell').value = set.dwell;
+  $('autoDwellValue').textContent = minutes(set.dwell * 1000);
+  $('autoSounds').setAttribute('aria-pressed', set.sounds);
+  $('autoSounds').textContent = set.sounds ? 'On' : 'Off';
   for (const el of document.querySelectorAll('[data-kind]')) el.hidden = !el.dataset.kind.split(' ').includes(current.kind);
   $('speed').value = s.speed;
   $('speedValue').textContent = s.speed + '%';
@@ -269,7 +305,7 @@ function render() {
   $('light').textContent = s.light ? 'On' : 'Off';
   $('smoke').value = s.smoke;
   $('smokeValue').textContent = s.smoke ? s.smoke + '%' : 'Off';
-  $('whistle').classList.toggle('down', s.whistle);
+  $('whistle').classList.toggle('down', s.whistle || s.autoWhistle);
   $('bus').textContent = t ? (t.busMv / 1000).toFixed(1) + ' V' : '–';
   $('applied').textContent = t ? t.applied + '%' : '–';
   $('bemf').textContent = t && t.bemfMv !== null ? (t.bemfMv / 1000).toFixed(2) + ' V' : '–';
@@ -330,8 +366,9 @@ function onTelemetry(train, event) {
 }
 
 function onDisconnected(train) {
-  clearInterval(train.timer);
   train.control = null;
+  train.auto = null;
+  syncWakeLock();
   const name = trainName(train);
   const index = trains.indexOf(train);
   if (index >= 0) trains.splice(index, 1);
@@ -366,8 +403,7 @@ async function addTrain() {
     telemetry.addEventListener('characteristicvaluechanged', event => onTelemetry(train, event));
     await telemetry.startNotifications();
     train.control = await service.getCharacteristic(CONTROL);
-    trains.push(train);
-    train.timer = setInterval(() => send(train), SEND_EVERY_MS);
+    trains.push(train);   // the ticker now repeats its command
     select(train);
     send(train);
   } catch (err) {
@@ -379,6 +415,7 @@ async function addTrain() {
 
 function stopAll() {
   for (const train of trains) {
+    endAuto(train);
     Object.assign(train.state, { speed: 0, throttle: 0, whistle: false, emergencyStop: true });
     send(train);
   }
@@ -386,15 +423,262 @@ function stopAll() {
   render();
 }
 
+// ---- Auto run: the page drives a train through station stops by itself ----
+// It works from the clock, not from the track: a "station" is wherever the train is when
+// the run time is up. Engines with cab controls are driven with throttle and brake, so
+// they coast in and their brakes squeal; the others get a speed that ramps gently.
+const CAPS = {
+  board:  { whistle: true },
+  bridge: {},
+  thomas: { whistle: true, announce: true, busy: true },
+  cab:    { cab: true, whistle: true, announce: true, guard: true },
+  castle: { cab: true, whistle: true, announce: true, guard: true },
+};
+const AUTO_DEFAULTS = { cruise: 30, run: 60, dwell: 15, sounds: true };   // percent, seconds, seconds
+const CAB_START_THROTTLE = 70;          // opened this far to get away, so the motor does not struggle
+const AUTO_ACCEL = 3, AUTO_DECEL = 5;   // percent a second, for engines driven by speed
+const STAND_BRAKE = 25;                 // brake held on while standing (cab controls)
+const CAB = { accel: 0.19, rolling: 0.01, drag: 0.06, curve: 3 };   // CAB_* in the firmware's config.h
+
+const clamp = (x, low, high) => Math.min(high, Math.max(low, x));
+
+function minutes(ms) {
+  const seconds = Math.max(0, Math.ceil(ms / 1000));
+  return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+}
+
+// Each engine keeps its own settings, under its Bluetooth name: Thomas and the Hogwarts
+// Express want different cruising speeds. 'autoRun' alone is where they were first kept.
+const autoKey = device => 'autoRun:' + (device.name || 'train');
+
+function loadAutoSettings(device) {
+  try {
+    const saved = localStorage.getItem(autoKey(device)) || localStorage.getItem('autoRun') || '{}';
+    return { ...AUTO_DEFAULTS, ...JSON.parse(saved) };
+  } catch (err) {
+    return { ...AUTO_DEFAULTS };
+  }
+}
+
+// Throttle opening (percent) that holds a speed (percent) on an engine with cab controls:
+// the firmware's own sum, turned round. The feedback in autoStep covers any difference.
+function cabThrottleFor(speed) {
+  const start = CAB.rolling / CAB.accel * 1.15;
+  const pull = (CAB.drag * speed / 100 + CAB.rolling) / CAB.accel;
+  return pull <= start ? 1 : Math.min(100, 100 * Math.pow((pull - start) / (1 - start), 1 / CAB.curve));
+}
+
+// An announcement or the guard's whistle is still sounding, or Thomas is ignoring commands.
+function soundBusy(train) {
+  const t = train.telemetry, caps = CAPS[train.kind];
+  if (!t) return false;
+  return !!((caps.announce && t.buttons & 0x09) || (caps.busy && t.flags & 0x10));
+}
+
+function toot(auto, at, ms) { auto.toots.push([at, at + ms]); }
+
+function autoStatus(train, now = Date.now()) {
+  const a = train.auto;
+  if (!a) return 'Off';
+  if (a.phase === 'boarding') return 'Leaving the station';
+  if (a.phase === 'running') return 'Running: next stop in ' + minutes(a.until - now);
+  if (a.phase === 'approaching') return a.ending ? 'Stopping to end the run' : 'Arriving at the station';
+  return 'At the station: leaves in ' + minutes(a.until - now);
+}
+
+function enterPhase(train, phase, now) {
+  const a = train.auto, s = train.state, set = train.autoSettings, caps = CAPS[train.kind];
+  a.phase = phase;
+  a.since = now;
+  if (phase === 'boarding') {
+    // Departure: "All aboard!", the guard's whistle, a toot, each where the engine has it.
+    a.steps = [];
+    if (set.sounds && caps.announce) a.steps.push({ act: () => { s.announcePresses++; }, then: 3 });
+    if (set.sounds && caps.guard) a.steps.push({ act: () => { s.bellPresses++; }, then: 2 });
+    if (set.sounds && caps.whistle) a.steps.push({ act: at => toot(a, at, 700), then: 1.5 });
+    a.stepAt = now + 500;
+  } else if (phase === 'running') {
+    a.until = now + set.run * 1000 * (0.8 + 0.4 * Math.random());
+    a.nextToot = now + (20 + 25 * Math.random()) * 1000;
+    a.integral = 0;
+    a.level = s.speed;
+    if (caps.cab) s.brake = 0;
+  } else if (phase === 'approaching') {
+    a.stoppedAt = null;
+    if (caps.cab) s.throttle = 0;
+    if (set.sounds && caps.whistle) toot(a, now + 300, 1500);
+  } else {   // standing
+    a.until = now + set.dwell * 1000;
+  }
+  if (phase === 'boarding' || phase === 'standing') {
+    if (caps.cab) Object.assign(s, { throttle: 0, brake: STAND_BRAKE });
+    else s.speed = 0;
+  }
+}
+
+function startAuto(train, now = Date.now()) {
+  const t = train.telemetry;
+  const moving = CAPS[train.kind].cab ? !!(t && t.applied) : train.state.speed > 0;
+  train.state.emergencyStop = false;
+  train.auto = { phase: null, since: now, last: now, until: 0, ending: false,
+                 steps: [], stepAt: 0, toots: [], nextToot: 0, integral: 0, level: 0, stoppedAt: null };
+  enterPhase(train, moving ? 'running' : 'boarding', now);
+  syncWakeLock();
+}
+
+// Hand the controls back at once, as they are (throttle shut on an engine with cab controls).
+function endAuto(train) {
+  if (!train.auto) return;
+  train.auto = null;
+  train.state.autoWhistle = false;
+  if (CAPS[train.kind].cab) train.state.throttle = 0;
+  syncWakeLock();
+}
+
+// End the run the gentle way: pull in to a station and stay there.
+function finishAuto(train, now = Date.now()) {
+  const a = train.auto;
+  if (!a) return;
+  if (a.phase === 'running') { a.ending = true; enterPhase(train, 'approaching', now); }
+  else if (a.phase === 'approaching') a.ending = true;
+  else endAuto(train);
+}
+
+// One step of a train's auto run. It goes by the clock, so late or bunched ticks do no harm.
+function autoStep(train, now) {
+  const a = train.auto, s = train.state, t = train.telemetry, set = train.autoSettings, caps = CAPS[train.kind];
+  const dt = Math.min(now - a.last, 1500) / 1000;
+  a.last = now;
+  const speedNow = t ? Math.abs(t.applied) : 0;
+  const elapsed = now - a.since;
+
+  if (a.phase === 'boarding') {
+    if (now >= a.stepAt && (!soundBusy(train) || now >= a.stepAt + 8000)) {
+      const step = a.steps.shift();
+      if (step) { step.act(now); a.stepAt = now + step.then * 1000; }
+      else enterPhase(train, 'running', now);
+    }
+  } else if (a.phase === 'running') {
+    if (caps.cab) {
+      const hold = cabThrottleFor(set.cruise), error = set.cruise - speedNow;
+      if (Math.abs(error) < 6) a.integral = clamp(a.integral + 0.5 * error * dt, -15, 15);
+      // Well below speed this sits at the starting throttle; near it, it eases back to hold.
+      // The speed comes in whole percent: ignore a one-percent flicker so the throttle sits still.
+      const push = Math.abs(error) <= 1 ? 0 : 3 * error;
+      s.throttle = Math.round(clamp(hold + push + a.integral, 0, Math.max(CAB_START_THROTTLE, hold + 12)));
+      s.brake = error < -10 ? 20 : 0;   // well over the speed asked for: it was turned down
+    } else {
+      a.level += clamp(set.cruise - a.level, -AUTO_DECEL * dt, AUTO_ACCEL * dt);
+      s.speed = Math.round(a.level);
+    }
+    if (set.sounds && caps.whistle && now >= a.nextToot && a.until - now > 10000) {
+      if (Math.random() < 0.5) toot(a, now, 1500);
+      else { toot(a, now, 500); toot(a, now + 900, 500); }
+      a.nextToot = now + (20 + 25 * Math.random()) * 1000;
+    }
+    if (now >= a.until) enterPhase(train, 'approaching', now);
+  } else if (a.phase === 'approaching') {
+    if (caps.cab) {
+      // Shut off and coast, then brake: firmly at first, lightly for the last few yards.
+      s.throttle = 0;
+      s.brake = elapsed < 3000 ? 0 : elapsed > 45000 ? 80 : speedNow > 12 ? 45 : STAND_BRAKE;
+      if (t && speedNow === 0 && elapsed > 1000) enterPhase(train, 'standing', now);
+    } else {
+      if (elapsed > 1500) a.level = Math.max(0, a.level - AUTO_DECEL * dt);
+      s.speed = Math.round(a.level);
+      if (a.level === 0) {
+        a.stoppedAt ??= now;
+        if ((t && t.applied === 0) || now - a.stoppedAt > 3000) enterPhase(train, 'standing', now);
+      }
+    }
+  } else if (a.ending) {
+    endAuto(train);
+    return;
+  } else if (now >= a.until) {
+    enterPhase(train, 'boarding', now);
+  }
+
+  a.toots = a.toots.filter(([, off]) => off > now);
+  s.autoWhistle = a.toots.some(([on]) => on <= now);
+}
+
+// Driving a train by hand takes it out of its auto run.
+function drive(changes) {
+  if (current) endAuto(current);
+  update(changes);
+}
+
+function setAuto(key, value) {
+  if (!current) return;
+  current.autoSettings[key] = value;
+  localStorage.setItem(autoKey(current.device), JSON.stringify(current.autoSettings));
+  renderPanel();
+}
+
+// Repeat every train's command (the firmware stops a train that goes quiet) and step the
+// auto runs. The beat comes from a worker because a hidden tab's own timers are slowed.
+function tick() {
+  const now = Date.now();
+  const wasAuto = current && current.auto;
+  for (const train of trains) {
+    if (train.auto) autoStep(train, now);
+    send(train);
+  }
+  if (wasAuto) { if (current.auto) renderPanel(); else render(); }
+}
+
+function startTicker() {
+  try {
+    const source = new Blob([`setInterval(() => postMessage(0), ${SEND_EVERY_MS});`], { type: 'text/javascript' });
+    const worker = new Worker(URL.createObjectURL(source));
+    worker.onmessage = tick;
+    worker.onerror = () => { worker.terminate(); setInterval(tick, SEND_EVERY_MS); };
+  } catch (err) {
+    setInterval(tick, SEND_EVERY_MS);
+  }
+}
+
+// Keep a phone's screen on while a train is on an auto run: a sleeping phone stops the page.
+let wakeLock = null, wakeLockPending = false;
+async function syncWakeLock() {
+  const wanted = trains.some(train => train.auto) && document.visibilityState === 'visible';
+  if (!wanted) {
+    if (wakeLock) { wakeLock.release(); wakeLock = null; }
+    return;
+  }
+  if (wakeLock || wakeLockPending || !navigator.wakeLock) return;
+  wakeLockPending = true;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    lock.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
+    wakeLock = lock;
+  } catch (err) {
+    // No wake lock (denied, or battery saver): the run still works while the page is open.
+  } finally {
+    wakeLockPending = false;
+  }
+  syncWakeLock();   // in case the last auto run ended while the request was pending
+}
+document.addEventListener('visibilitychange', syncWakeLock);
+
 $('add').addEventListener('click', addTrain);
 $('stopAll').addEventListener('click', stopAll);
 $('disconnect').addEventListener('click', () => { if (current) current.device.gatt.disconnect(); });
-$('speed').addEventListener('input', e => update({ speed: +e.target.value }));
-$('forward').addEventListener('click', () => update({ direction: 1 }));
-$('reverse').addEventListener('click', () => update({ direction: -1 }));
-$('stop').addEventListener('click', () => update({ speed: 0, throttle: 0, emergencyStop: true }));
-$('throttle').addEventListener('input', e => update({ throttle: +e.target.value }));
-$('brake').addEventListener('input', e => update({ brake: +e.target.value }));
+$('speed').addEventListener('input', e => drive({ speed: +e.target.value }));
+$('forward').addEventListener('click', () => drive({ direction: 1 }));
+$('reverse').addEventListener('click', () => drive({ direction: -1 }));
+$('stop').addEventListener('click', () => drive({ speed: 0, throttle: 0, emergencyStop: true }));
+$('throttle').addEventListener('input', e => drive({ throttle: +e.target.value }));
+$('brake').addEventListener('input', e => drive({ brake: +e.target.value }));
+$('auto').addEventListener('click', () => {
+  if (!current) return;
+  if (current.auto) finishAuto(current); else startAuto(current);
+  update({});
+});
+$('autoCruise').addEventListener('input', e => setAuto('cruise', +e.target.value));
+$('autoRun').addEventListener('input', e => setAuto('run', +e.target.value));
+$('autoDwell').addEventListener('input', e => setAuto('dwell', +e.target.value));
+$('autoSounds').addEventListener('click', () => setAuto('sounds', !current.autoSettings.sounds));
 $('volume').addEventListener('input', e => {
   localStorage.setItem('thomasVolume', e.target.value);
   update({ volume: +e.target.value });
@@ -417,6 +701,7 @@ for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 whistle.addEventListener('contextmenu', e => e.preventDefault());
 
 render();
+startTicker();
 if (!navigator.bluetooth) {
   $('add').disabled = true;
   say('This browser has no Web Bluetooth. Use Chrome or Edge on Android, Windows or macOS.', 'warn');
