@@ -109,6 +109,8 @@
         <button id="whistleRecorded" aria-pressed="false">Recorded</button>
         <button id="whistleBoth" aria-pressed="true">Both</button>
       </div>
+      <div class="row" style="margin-top:12px"><span class="label">Chuffs under the whistle</span><span class="value" id="duckValue">75%</span></div>
+      <input id="duck" type="range" min="0" max="100" step="5" value="75" aria-label="How loud the chuffs stay while the recorded whistle plays">
     </div>
     <div data-kind="board castle">
       <div class="row" style="margin-top:12px"><span class="label">Whistle strength</span><span class="value" id="pitchValue">100%</span></div>
@@ -177,7 +179,8 @@ function newTrain(device) {
     state: { speed: 0, direction: 1, whistle: false, autoWhistle: false, pitch: 100, light: true, smoke: 0, emergencyStop: false,
              bellPresses: 0, announcePresses: 0, throttle: 0, brake: 0,
              volume: +(localStorage.getItem('thomasVolume') ?? 80),
-             whistleMode: +(localStorage.getItem('whistleMode') ?? 2) },   // 0 air, 1 recorded, 2 both
+             whistleMode: +(localStorage.getItem('whistleMode') ?? 2),     // 0 air, 1 recorded, 2 both
+             duck: +(localStorage.getItem('whistleDuck') ?? 75) },         // percent the chuffs keep under a whistle recording
     telemetry: null,
   };
 }
@@ -210,9 +213,9 @@ function trainStatus(train) {
 
 function packet(state) {
   // Bytes 5-7 are read by Thomas's firmware and the Hogwarts board with sound, 8-10 (cab
-  // controls, volume) by those on direct drive, 11 (which whistle) by the Hogwarts board;
-  // the others ignore anything past what they use.
-  const p = new DataView(new ArrayBuffer(12));
+  // controls, volume) by those on direct drive, 11 and 12 (which whistle, and how loud the
+  // chuffs stay under it) by the Hogwarts board; the others ignore anything past what they use.
+  const p = new DataView(new ArrayBuffer(13));
   p.setInt8(0, state.direction * state.speed);
   p.setUint8(1, state.whistle || state.autoWhistle ? state.pitch : 0);
   p.setUint8(2, state.light ? 100 : 0);
@@ -225,6 +228,7 @@ function packet(state) {
   p.setUint8(9, state.brake);
   p.setUint8(10, state.volume);   // 0 = sound off
   p.setUint8(11, state.whistleMode);
+  p.setUint8(12, state.duck);
   return p;
 }
 
@@ -323,6 +327,8 @@ function renderPanel() {
   $('brakeValue').textContent = s.brake ? s.brake + '%' : 'Off';
   $('volume').value = s.volume;
   $('volumeValue').textContent = s.volume ? s.volume + '%' : 'Off';
+  $('duck').value = s.duck;
+  $('duckValue').textContent = s.duck ? s.duck + '%' : 'Silent';
   $('cabSpeed').textContent = !t ? '–' : t.applied === 0 ? 'Stopped' : Math.abs(t.applied) + '% ' + (t.applied > 0 ? 'forward' : 'reverse');
   $('duty').textContent = t && t.duty !== null ? t.duty + '%' : '–';
   $('bell').textContent = current.kind === 'cab' || current.kind === 'castle' ? "Guard's whistle" : 'Bell';
@@ -755,6 +761,10 @@ $('autoEvents').addEventListener('click', () => setAuto('events', !current.autoS
 $('volume').addEventListener('input', e => {
   localStorage.setItem('thomasVolume', e.target.value);
   update({ volume: +e.target.value });
+});
+$('duck').addEventListener('input', e => {
+  localStorage.setItem('whistleDuck', e.target.value);
+  update({ duck: +e.target.value });
 });
 $('pitch').addEventListener('input', e => update({ pitch: +e.target.value }));
 ['whistleAir', 'whistleRecorded', 'whistleBoth'].forEach((id, mode) => $(id).addEventListener('click', () => {
